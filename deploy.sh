@@ -47,7 +47,7 @@ echo "    -oneshot answers in its contract"
 
 # Runner machines download this wrapper from the bridge too; the shared script
 # in llm-bridge-runner cross-builds and publishes it (todo 919fa8b7).
-( cd "$REPO_DIR" && "$REPO_DIR/../llm-bridge-runner/scripts/publish-harness-wrapper.sh" "$BIN_NAME" )
+( cd "$REPO_DIR" && "$REPO_DIR/../llm-bridge-server/runner/scripts/publish-harness-wrapper.sh" "$BIN_NAME" )
 
 "$HOME/bin/deploy-gate" record
 echo "==> Done. Rollback: the newest $USER_BIN.backup-* next to it."
