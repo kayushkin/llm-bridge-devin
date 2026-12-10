@@ -35,11 +35,19 @@ Built and measured against devin 3000.12.43.
   the cancel is not answered within 30 s, and reports `TURN_IDLE_TIMEOUT`. The
   next message restarts Devin and reloads the session.
 - **Models.** The bridge sends a model-store id (`claude-opus-5-5`) and an
-  effort. Devin names one variant per effort (`claude-opus-5-5-high`).
-  `devin models list --format json` is the catalog. A family with no effort
-  takes Devin's first-listed variant. A Devin variant id (`swe-2-flash-medium`)
-  passes through unchanged. The session's `model` config option lists what the
-  account may use, and anything else fails with `MODEL_UNAVAILABLE`.
+  effort. An ACP session takes them as two config options: `model` offers one
+  entry per family, at that family's default effort (`claude-opus-5-5-medium`),
+  and `thought_level` takes the effort. The wrapper sets `model` to the
+  family's entry, then `thought_level`; choosing a model resets the effort to
+  that model's default. A Devin variant id (`claude-opus-5-5-high`) becomes its
+  family's entry and the rest of its id the effort. `devin models list
+  --format json` says which family a variant belongs to. A family the `model`
+  option does not offer fails with `MODEL_UNAVAILABLE`, an effort the model
+  does not run at with `EFFORT_UNAVAILABLE`. `session_info` reports the family
+  and the `thought_level` Devin reports, so it shows what runs, not what was
+  asked for.
+- **Cost in ACUs.** Each turn's `result` carries `cost.acu`, from
+  `_cognition.ai/agent_stopped`'s `stats.acuCost`, and no dollars.
 
 ## Modes
 
@@ -55,7 +63,7 @@ Built and measured against devin 3000.12.43.
 
 | Gap | What the wrapper does |
 |---|---|
-| No cost in ACP: usage has tokens but no dollars, credits or ACUs | Reports tokens and leaves `cost` empty, rather than estimating from list prices |
+| No dollars in ACP: usage has tokens, and the turn's ACUs come only in Cognition's own `agent_stopped` notification | Reports tokens and `cost.acu`, and leaves `cost.total_usd` at zero; the server's price per ACU turns ACUs into dollars |
 | The usage in `session/prompt`'s answer covers only the turn's last model call (a four-call turn answered 14,082 input tokens; its calls summed to 53,792) | Sums the turn's `usage_update` notifications, one per model call |
 | Cached tokens come only for the last call (`cachedReadTokens` in the prompt answer; `usage_update` has none) | Reports that figure as it is; across a whole turn it understates what was cached |
 | No system prompt in ACP | Sends the system prompt as an embedded resource ahead of a new session's first message. Devin reads the project's `AGENTS.md` itself. Its one always-on rules file, `~/.devin/global_rules.md`, applies to every Devin session on the machine, so it cannot carry one session's prompt. |

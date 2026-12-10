@@ -61,10 +61,6 @@ func oneShot(ctx context.Context, cfg Config, request msg.OneShotRequest) (*msg.
 	if err != nil {
 		return nil, err
 	}
-	modelUID, err := resolveDevinModel(catalog, request.Model, "")
-	if err != nil {
-		return nil, err
-	}
 
 	workDir, err := os.MkdirTemp("", "llm-bridge-devin-oneshot-")
 	if err != nil {
@@ -102,7 +98,7 @@ func oneShot(ctx context.Context, cfg Config, request msg.OneShotRequest) (*msg.
 	bridge.mcpServers = []mcpServer{}
 	bridge.systemPrompt = request.SystemPrompt
 	bridge.mu.Unlock()
-	if err := bridge.openSession("", modelUID); err != nil {
+	if err := bridge.openSession("", request.Model, ""); err != nil {
 		return nil, err
 	}
 	bridge.mu.Lock()

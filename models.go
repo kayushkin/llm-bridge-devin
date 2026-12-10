@@ -1,11 +1,15 @@
 package main
 
 // The bridge names a model by its model-store registry id (claude-opus-5-5,
-// gpt-6-astra), and effort separately. Devin names one model variant per
-// effort level (claude-opus-5-5-high). Devin's catalog — `devin models list
-// --format json` — is the source of truth for which variants exist, and the
-// session's own "model" config option is the source of truth for which of them
-// this account may use.
+// gpt-6-astra), and effort separately. Devin's catalog — `devin models list
+// --format json` — lists one variant per effort (claude-opus-5-5-high), but an
+// ACP session takes the two apart (measured on devin 3000.17.16): its "model"
+// config option offers one entry per family, at that family's default effort
+// (claude-opus-5-5-medium), and its "thought_level" option takes the effort
+// (low … max, a list that depends on the model). Choosing a model resets the
+// effort to that model's default. The session's own options are the source of
+// truth for what this account may use; the catalog only says which family a
+// variant belongs to.
 
 import (
 	"encoding/json"
@@ -43,57 +47,85 @@ func loadDevinModelCatalog(devinPath string) ([]devinModelFamily, error) {
 	return listing.Families, nil
 }
 
-// resolveDevinModel picks the devin variant for a bridge model and effort.
+// chooseModelOption picks the session's "model" option entry and the
+// effort to send as "thought_level" for a bridge model and effort:
 //
-//   - A model that is already a variant uid ("swe-2-flash-medium") is used as
-//     it is; effort must then be empty or agree with it.
-//   - A family ("claude-opus-5-5") with an effort becomes "<family>-<effort>",
-//     which must exist in the catalog.
-//   - A family with no effort becomes the family's first variant, which is
-//     the one devin's catalog lists first and its own picker opens on.
+//   - A model the option list holds itself ("claude-opus-4-6-thinking") is
+//     used as it is.
+//   - A catalog variant ("claude-opus-5-5-high") becomes its family's entry,
+//     and the rest of its id the effort; an effort asked for alongside must
+//     agree with it.
+//   - A family ("claude-opus-5-5", by uid or slug) becomes its entry.
 //
-// Anything else is an error naming what devin does offer.
-func resolveDevinModel(catalog []devinModelFamily, model, effort string) (string, error) {
-	if model == "" {
-		return "", nil
+// An empty effort leaves devin's default for the model. A family the session
+// offers no entry for is MODEL_UNAVAILABLE; a model the catalog lacks is an
+// error naming what it has.
+func chooseModelOption(catalog []devinModelFamily, options []string, model, effort string) (string, string, error) {
+	if containsString(options, model) {
+		return model, effort, nil
 	}
-	for _, family := range catalog {
-		for _, variant := range family.Variants {
-			if variant.ModelUID == model {
-				if effort != "" && !strings.HasSuffix(model, "-"+effort) && !strings.Contains(model, "-"+effort+"-") {
-					return "", fmt.Errorf("model %q is a fixed devin variant and does not match effort %q", model, effort)
-				}
-				return model, nil
-			}
+	family, variantEffort, found := findDevinFamily(catalog, model)
+	if !found {
+		return "", "", fmt.Errorf("devin's model catalog has no %q (families: %v)", model, catalogFamilies(catalog))
+	}
+	if variantEffort != "" {
+		if effort != "" && effort != variantEffort {
+			return "", "", fmt.Errorf("model %q is a fixed devin variant and does not match effort %q", model, effort)
+		}
+		effort = variantEffort
+	}
+	for _, option := range options {
+		if familyOfVariant(catalog, option) == family.FamilyUID {
+			return option, effort, nil
 		}
 	}
-	for _, family := range catalog {
-		if family.FamilyUID != model && family.Slug != model {
-			continue
-		}
-		if len(family.Variants) == 0 {
-			return "", fmt.Errorf("devin lists model family %q with no variants", model)
-		}
-		if effort == "" {
-			return family.Variants[0].ModelUID, nil
-		}
-		want := family.FamilyUID + "-" + effort
-		for _, variant := range family.Variants {
-			if variant.ModelUID == want {
-				return want, nil
-			}
-		}
-		return "", fmt.Errorf("devin has no %q: model %q offers efforts %v", want, model, familyEfforts(family))
-	}
-	return "", fmt.Errorf("devin's model catalog has no %q (families: %v)", model, catalogFamilies(catalog))
+	return "", "", fmt.Errorf("MODEL_UNAVAILABLE: this Devin account may not use %q; it offers %v", model, options)
 }
 
-func familyEfforts(family devinModelFamily) []string {
-	var efforts []string
-	for _, variant := range family.Variants {
-		efforts = append(efforts, strings.TrimPrefix(variant.ModelUID, family.FamilyUID+"-"))
+// findDevinFamily finds the family a family id, slug or variant uid names,
+// and for a variant the effort its id adds to the family's.
+func findDevinFamily(catalog []devinModelFamily, model string) (devinModelFamily, string, bool) {
+	for _, family := range catalog {
+		if family.FamilyUID == model || family.Slug == model {
+			return family, "", true
+		}
+		for _, variant := range family.Variants {
+			if variant.ModelUID == model {
+				return family, strings.TrimPrefix(strings.TrimPrefix(model, variantBase(family)), "-"), true
+			}
+		}
 	}
-	return efforts
+	return devinModelFamily{}, "", false
+}
+
+// variantBase is the id every variant of a family starts with: the family
+// uid as variant ids spell it, which is not always the family uid itself
+// (family claude-opus-4.7 has variants claude-opus-4-7-medium, …).
+func variantBase(family devinModelFamily) string {
+	if len(family.Variants) == 0 {
+		return family.FamilyUID
+	}
+	base := family.Variants[0].ModelUID
+	for _, variant := range family.Variants[1:] {
+		for !strings.HasPrefix(variant.ModelUID, base) {
+			base = base[:len(base)-1]
+		}
+	}
+	// A shared prefix that ends inside a word (x-high, x-hyper share "x-h")
+	// is cut back to the last whole word, unless a variant is that id itself.
+	if !strings.HasSuffix(base, "-") && !familyHasVariant(family, base) {
+		base = base[:strings.LastIndex(base, "-")+1]
+	}
+	return strings.TrimSuffix(base, "-")
+}
+
+func familyHasVariant(family devinModelFamily, uid string) bool {
+	for _, variant := range family.Variants {
+		if variant.ModelUID == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func catalogFamilies(catalog []devinModelFamily) []string {
@@ -103,19 +135,6 @@ func catalogFamilies(catalog []devinModelFamily) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-// effortOfVariant reads the effort back out of a variant uid, for
-// session_info: "claude-opus-5-5-high" in family claude-opus-5-5 is "high".
-func effortOfVariant(catalog []devinModelFamily, uid string) string {
-	for _, family := range catalog {
-		for _, variant := range family.Variants {
-			if variant.ModelUID == uid {
-				return strings.TrimPrefix(uid, family.FamilyUID+"-")
-			}
-		}
-	}
-	return ""
 }
 
 // familyOfVariant is the bridge-facing model id of a variant.

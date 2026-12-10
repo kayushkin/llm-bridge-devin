@@ -43,6 +43,10 @@ type translator struct {
 	callUsages       []msg.TokenUsage
 	modelLabel       string
 	agentStoppedSeen bool
+	// turnACU is the turn's cost in ACUs, from _cognition.ai/agent_stopped's
+	// stats.acuCost. The usage_update copies carry the session's running ACU
+	// total instead (cognition.ai/totalAcuCost), measured on devin 3000.17.16.
+	turnACU float64
 }
 
 func newTranslator(emit func(msg.Event)) *translator {
@@ -78,6 +82,7 @@ func (t *translator) beginTurn() {
 	t.inferenceCalls = 0
 	t.callUsages = nil
 	t.agentStoppedSeen = false
+	t.turnACU = 0
 }
 
 // nextMessageID starts a new assistant message: the first text after the turn
@@ -346,13 +351,19 @@ func (t *translator) handleCognitionNotification(method string, params json.RawM
 		var stopped struct {
 			Cause string `json:"cause"`
 			Stats struct {
-				ModelLabel string `json:"modelLabel"`
+				ModelLabel string  `json:"modelLabel"`
+				ACUCost    float64 `json:"acuCost"`
 			} `json:"stats"`
 		}
 		_ = json.Unmarshal(params, &stopped)
 		t.agentStoppedSeen = true
 		if stopped.Stats.ModelLabel != "" {
 			t.modelLabel = stopped.Stats.ModelLabel
+		}
+		// The last report of the turn stands: it is the turn's total, and
+		// adding a subagent's own stop to it would count that work twice.
+		if stopped.Stats.ACUCost > 0 {
+			t.turnACU = stopped.Stats.ACUCost
 		}
 		t.emitSystemLocked("agent_stopped", stopped.Cause, frame)
 	default:
@@ -393,8 +404,13 @@ func (t *translator) finishTurn(result promptResult, model string, frame json.Ra
 		usage.CacheWriteTokens = result.Usage.CachedWriteTokens
 		usage.ReasoningTokens = result.Usage.ThoughtTokens
 	}
+	var cost *msg.Cost
+	if t.turnACU > 0 {
+		cost = &msg.Cost{ACU: t.turnACU}
+	}
 	e := t.event(msg.EventResult)
 	e.Result = &msg.ResultEvent{
+		Cost:          cost,
 		Text:          t.textSinceTool.String(),
 		IsError:       result.StopReason == "refusal",
 		Usage:         usage,

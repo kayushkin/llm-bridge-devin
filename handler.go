@@ -100,14 +100,18 @@ type Bridge struct {
 	catalog          []devinModelFamily
 	modelUID         string
 	modelOptions     []string
-	modeID           string
-	slashCommands    []string
-	systemPrompt     string
-	systemPromptSent bool
-	start            StartParams
-	process          *devinProcess
-	turnRunning      bool
-	turnCancel       context.CancelFunc
+	// thoughtLevel is the session's "thought_level" option: the effort
+	// devin runs the model at. Empty when devin offers no such option.
+	thoughtLevel        string
+	thoughtLevelOptions []string
+	modeID              string
+	slashCommands       []string
+	systemPrompt        string
+	systemPromptSent    bool
+	start               StartParams
+	process             *devinProcess
+	turnRunning         bool
+	turnCancel          context.CancelFunc
 
 	// replaying is true while session/load replays history; its updates
 	// are not new events.
@@ -167,10 +171,6 @@ func (b *Bridge) HandleStart(params StartParams) error {
 	if err != nil {
 		return err
 	}
-	modelUID, err := resolveDevinModel(catalog, params.Model, params.Effort)
-	if err != nil {
-		return err
-	}
 	servers, err := readMCPServers(params.MCPConfig)
 	if err != nil {
 		return err
@@ -212,15 +212,16 @@ func (b *Bridge) HandleStart(params StartParams) error {
 			return errors.New("resume requested with no harness_session_id")
 		}
 	}
-	if err := b.openSession(resumeID, modelUID); err != nil {
+	if err := b.openSession(resumeID, params.Model, params.Effort); err != nil {
 		return err
 	}
 	b.emitSessionInfo()
 	return nil
 }
 
-// openSession spawns devin and creates or loads the ACP session.
-func (b *Bridge) openSession(resumeID, modelUID string) error {
+// openSession spawns devin, creates or loads the ACP session, and puts it on
+// the model and effort asked for (empty for devin's defaults).
+func (b *Bridge) openSession(resumeID, model, effort string) error {
 	process, initResult, err := b.spawnDevin()
 	if err != nil {
 		return err
@@ -275,40 +276,63 @@ func (b *Bridge) openSession(resumeID, modelUID string) error {
 	b.modeID = "bypass"
 	b.mu.Unlock()
 
-	if modelUID != "" {
-		if err := b.setModel(ctx, modelUID); err != nil {
+	return b.selectModel(ctx, model, effort)
+}
+
+// selectModel puts the session on a bridge model and effort: the "model"
+// option first, because choosing one resets the effort to that model's
+// default, then "thought_level". An empty model keeps the current one, and an
+// empty effort keeps devin's choice.
+func (b *Bridge) selectModel(ctx context.Context, model, effort string) error {
+	b.mu.Lock()
+	catalog, options, current := b.catalog, append([]string(nil), b.modelOptions...), b.modelUID
+	b.mu.Unlock()
+	option := current
+	if model != "" {
+		var err error
+		if option, effort, err = chooseModelOption(catalog, options, model, effort); err != nil {
 			return err
 		}
 	}
-	return nil
+	if option != current {
+		if err := b.setConfigOption(ctx, "model", option); err != nil {
+			return err
+		}
+	}
+	if effort == "" {
+		return nil
+	}
+	b.mu.Lock()
+	level, levels := b.thoughtLevel, append([]string(nil), b.thoughtLevelOptions...)
+	b.mu.Unlock()
+	if level == effort {
+		return nil
+	}
+	if !containsString(levels, effort) {
+		return fmt.Errorf("EFFORT_UNAVAILABLE: devin runs %s at efforts %v, not %q", familyOfVariant(catalog, option), levels, effort)
+	}
+	return b.setConfigOption(ctx, "thought_level", effort)
 }
 
-func (b *Bridge) setModel(ctx context.Context, modelUID string) error {
+// setConfigOption sets one session config option and checks devin now
+// reports the value asked for.
+func (b *Bridge) setConfigOption(ctx context.Context, configID, value string) error {
 	b.mu.Lock()
-	process, sessionID, options := b.process, b.harnessSessionID, b.modelOptions
+	process, sessionID := b.process, b.harnessSessionID
 	b.mu.Unlock()
 	if process == nil {
 		return errors.New("devin is not running")
 	}
-	if len(options) > 0 && !containsString(options, modelUID) {
-		return fmt.Errorf("MODEL_UNAVAILABLE: this Devin account may not use %q; it offers %v", modelUID, options)
-	}
 	var result setConfigOptionResult
-	if err := process.conn.call(ctx, "session/set_config_option", setConfigOptionParams{SessionID: sessionID, ConfigID: "model", Value: modelUID}, &result); err != nil {
-		return fmt.Errorf("set devin model %s: %w", modelUID, err)
+	if err := process.conn.call(ctx, "session/set_config_option", setConfigOptionParams{SessionID: sessionID, ConfigID: configID, Value: value}, &result); err != nil {
+		return fmt.Errorf("set devin %s to %s: %w", configID, value, err)
 	}
 	b.applyConfigOptions(result.ConfigOptions)
-	b.mu.Lock()
-	if b.modelUID != modelUID {
-		got := b.modelUID
-		b.mu.Unlock()
-		if len(result.ConfigOptions) > 0 {
-			return fmt.Errorf("devin accepted model %s but reports %s", modelUID, got)
+	for _, option := range result.ConfigOptions {
+		if option.ID == configID && option.CurrentValue != value {
+			return fmt.Errorf("devin accepted %s %s but reports %s", configID, value, option.CurrentValue)
 		}
-		b.mu.Lock()
-		b.modelUID = modelUID
 	}
-	b.mu.Unlock()
 	return nil
 }
 
@@ -322,6 +346,12 @@ func (b *Bridge) applyConfigOptions(options []configOption) {
 			b.modelOptions = b.modelOptions[:0]
 			for _, choice := range option.Options {
 				b.modelOptions = append(b.modelOptions, choice.Value)
+			}
+		case "thought_level":
+			b.thoughtLevel = option.CurrentValue
+			b.thoughtLevelOptions = b.thoughtLevelOptions[:0]
+			for _, choice := range option.Options {
+				b.thoughtLevelOptions = append(b.thoughtLevelOptions, choice.Value)
 			}
 		case "mode":
 			b.modeID = option.CurrentValue
@@ -543,7 +573,7 @@ func (b *Bridge) runTurns() {
 func (b *Bridge) ensureProcess() error {
 	b.mu.Lock()
 	alive := b.process != nil
-	harnessID, modelUID := b.harnessSessionID, b.modelUID
+	harnessID, modelUID, level := b.harnessSessionID, b.modelUID, b.thoughtLevel
 	b.mu.Unlock()
 	if alive {
 		return nil
@@ -552,7 +582,7 @@ func (b *Bridge) ensureProcess() error {
 		return errors.New("no devin session: start failed or was never sent")
 	}
 	log.Printf("devin is not running; restarting and loading session %s", harnessID)
-	return b.openSession(harnessID, modelUID)
+	return b.openSession(harnessID, modelUID, level)
 }
 
 func (b *Bridge) runTurn(message queuedMessage) error {
@@ -703,7 +733,8 @@ func (b *Bridge) HandleCompact() error {
 }
 
 // HandleConfig applies a config:<json> request: model and effort take effect
-// on the next model call; disabled tools are fixed at start.
+// on the next model call; disabled tools are fixed at start. A model asked for
+// alone runs at its own default effort, which is what devin does.
 func (b *Bridge) HandleConfig(raw string) error {
 	var request sessionConfigRequest
 	if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -715,31 +746,20 @@ func (b *Bridge) HandleConfig(raw string) error {
 	if request.Model == nil && request.Effort == nil {
 		return nil
 	}
-	b.mu.Lock()
-	catalog := b.catalog
-	model := familyOfVariant(catalog, b.modelUID)
-	effort := effortOfVariant(catalog, b.modelUID)
-	b.mu.Unlock()
+	var model, effort string
 	if request.Model != nil {
 		model = *request.Model
-		if request.Effort == nil {
-			effort = ""
-		}
 	}
 	if request.Effort != nil {
 		effort = *request.Effort
 	}
-	uid, err := resolveDevinModel(catalog, model, effort)
-	if err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(b.ctx, time.Minute)
 	defer cancel()
-	if err := b.setModel(ctx, uid); err != nil {
-		return err
-	}
+	err := b.selectModel(ctx, model, effort)
+	// What devin runs now is reported either way: a refused effort can follow
+	// an accepted model.
 	b.emitSessionInfo()
-	return nil
+	return err
 }
 
 func (b *Bridge) emitSessionInfo() {
@@ -748,7 +768,7 @@ func (b *Bridge) emitSessionInfo() {
 		SystemPrompt:   b.systemPrompt,
 		WorkingDir:     b.workDir,
 		Model:          familyOfVariant(b.catalog, b.modelUID),
-		Effort:         effortOfVariant(b.catalog, b.modelUID),
+		Effort:         b.thoughtLevel,
 		PermissionMode: b.start.PermissionMode,
 		SlashCommands:  append([]string(nil), b.slashCommands...),
 	}

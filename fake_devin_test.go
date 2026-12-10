@@ -2,7 +2,10 @@ package main
 
 // A fake `devin` for tests: the test binary re-runs itself with
 // FAKE_DEVIN_BEHAVIOR set and answers `models list` and `acp` the way devin
-// 3000.12 does, closely enough to exercise the wrapper without a model call.
+// 3000.17 does, closely enough to exercise the wrapper without a model call:
+// the session's "model" option offers one entry per family, and the effort is
+// the separate "thought_level" option, reset to the model's default when the
+// model changes.
 //
 // Behaviors:
 //   normal  — a prompt gets a thought, a tool call, its result, text, and
@@ -17,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -31,8 +35,21 @@ func TestMain(m *testing.M) {
 
 const fakeCatalog = `{"families":[
  {"family_uid":"claude-opus-5-5","slug":"claude-opus-5-5","variants":[{"model_uid":"claude-opus-5-5-medium"},{"model_uid":"claude-opus-5-5-high"},{"model_uid":"claude-opus-5-5-high-fast"}]},
- {"family_uid":"swe-2-flash","slug":"swe-2-flash","variants":[{"model_uid":"swe-2-flash-medium","cost_tier":"Free"}]}
+ {"family_uid":"swe-2-flash","slug":"swe-2-flash","variants":[{"model_uid":"swe-2-flash-medium","cost_tier":"Free"}]},
+ {"family_uid":"claude-opus-4.7","slug":"claude-opus-4.7","variants":[{"model_uid":"claude-opus-4-7-medium"},{"model_uid":"claude-opus-4-7-high"}]},
+ {"family_uid":"claude-sonnet-5-5","slug":"claude-sonnet-5.5","variants":[{"model_uid":"claude-sonnet-5-5-medium"}]}
 ]}`
+
+// fakeModelOptions is the session's "model" option: one entry per family the
+// account may use (not claude-sonnet-5-5), and fakeThoughtLevels the efforts
+// each runs at.
+var fakeModelOptions = []string{"swe-2-flash-medium", "claude-opus-5-5-medium", "claude-opus-4-7-medium"}
+
+var fakeThoughtLevels = map[string][]string{
+	"swe-2-flash-medium":     {"medium"},
+	"claude-opus-5-5-medium": {"low", "medium", "high", "max"},
+	"claude-opus-4-7-medium": {"low", "medium", "high"},
+}
 
 func runFakeDevin(behavior string, args []string) {
 	for i, arg := range args {
@@ -65,11 +82,22 @@ func fakeACP(behavior string) {
 	update := func(sessionID string, update map[string]any) {
 		write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sessionID, "update": update}})
 	}
-	modelOption := func(current string) []map[string]any {
-		return []map[string]any{{
-			"id": "model", "category": "model", "type": "select", "currentValue": current,
-			"options": []map[string]any{{"value": "swe-2-flash-medium"}, {"value": "claude-opus-5-5-high"}},
-		}}
+	choices := func(values []string) []map[string]any {
+		out := []map[string]any{}
+		for _, value := range values {
+			out = append(out, map[string]any{"value": value})
+		}
+		return out
+	}
+	model, level := "swe-2-flash-medium", "medium"
+	configOptions := func() []map[string]any {
+		return []map[string]any{
+			{"id": "model", "category": "model", "type": "select", "currentValue": model, "options": choices(fakeModelOptions)},
+			{"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": level, "options": choices(fakeThoughtLevels[model])},
+		}
+	}
+	invalid := func(id json.RawMessage, why string) {
+		write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32602, "message": "Invalid params", "data": why}})
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024)
@@ -90,6 +118,7 @@ func fakeACP(behavior string) {
 		}
 		var params struct {
 			SessionID string `json:"sessionId"`
+			ConfigID  string `json:"configId"`
 			Value     string `json:"value"`
 		}
 		_ = json.Unmarshal(frame.Params, &params)
@@ -97,15 +126,24 @@ func fakeACP(behavior string) {
 		case "initialize":
 			reply(map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true}, "agentInfo": map[string]any{"name": "fake", "title": "Fake Devin", "version": "0"}})
 		case "session/new":
-			reply(map[string]any{"sessionId": "fake-session", "configOptions": modelOption("swe-2-flash-medium")})
+			reply(map[string]any{"sessionId": "fake-session", "configOptions": configOptions()})
 			update("fake-session", map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []map[string]any{{"name": "compact"}}})
 		case "session/load":
 			update(params.SessionID, map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": "old prompt"}})
-			reply(map[string]any{"configOptions": modelOption("swe-2-flash-medium")})
+			reply(map[string]any{"configOptions": configOptions()})
 		case "session/set_mode":
 			reply(map[string]any{})
 		case "session/set_config_option":
-			reply(map[string]any{"configOptions": modelOption(params.Value)})
+			switch {
+			case params.ConfigID == "model" && fakeThoughtLevels[params.Value] != nil:
+				model, level = params.Value, "medium"
+			case params.ConfigID == "thought_level" && slices.Contains(fakeThoughtLevels[model], params.Value):
+				level = params.Value
+			default:
+				invalid(frame.ID, fmt.Sprintf("Invalid value '%s' for config option '%s'", params.Value, params.ConfigID))
+				continue
+			}
+			reply(map[string]any{"configOptions": configOptions()})
 		case "session/delete":
 			reply(map[string]any{})
 		case "session/cancel":
@@ -126,6 +164,7 @@ func fakeACP(behavior string) {
 			update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 110, "size": 1000, "_meta": map[string]any{"cognition.ai/inputTokens": 100, "cognition.ai/outputTokens": 20}})
 			update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "done: "}})
 			update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "a.txt"}})
+			write(map[string]any{"jsonrpc": "2.0", "method": "_cognition.ai/agent_stopped", "params": map[string]any{"cause": "complete", "sessionId": sid, "stats": map[string]any{"modelLabel": "SWE-2 Flash", "acuCost": 0.25}}})
 			reply(map[string]any{"stopReason": "end_turn", "usage": map[string]any{"totalTokens": 120, "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 40}})
 		default:
 			if len(frame.ID) > 0 && frame.Method != "" {

@@ -96,6 +96,9 @@ func TestTurnTranslatesToolCallsTextAndUsage(t *testing.T) {
 	if result.Result.APICalls != 2 || result.Result.Model != "swe-2-flash" {
 		t.Errorf("api calls %d model %q", result.Result.APICalls, result.Result.Model)
 	}
+	if result.Result.Cost == nil || result.Result.Cost.ACU != 0.25 || result.Result.Cost.TotalUSD != 0 {
+		t.Errorf("cost = %+v, want agent_stopped's 0.25 ACU and no dollars", result.Result.Cost)
+	}
 	if result.HarnessSessionID != "fake-session" || result.BridgeSessionID != "br_test" {
 		t.Errorf("ids: bridge %q harness %q", result.BridgeSessionID, result.HarnessSessionID)
 	}
@@ -219,20 +222,39 @@ func TestResumeLoadsWithoutReplayingHistoryAsNewEvents(t *testing.T) {
 	}
 }
 
-func TestConfigSwitchesModelAndRefusesOneTheAccountLacks(t *testing.T) {
-	bridge, _, _ := startFakeBridge(t, "normal", nil)
+func TestConfigSetsModelThenEffortAndReportsWhatDevinRuns(t *testing.T) {
+	bridge, recorder, _ := startFakeBridge(t, "normal", nil)
 	if err := bridge.HandleConfig(`{"model":"claude-opus-5-5","effort":"high"}`); err != nil {
-		t.Fatalf("switch to an offered model: %v", err)
+		t.Fatalf("switch to an offered model and effort: %v", err)
 	}
-	if bridge.modelUID != "claude-opus-5-5-high" {
-		t.Errorf("model = %q", bridge.modelUID)
+	if bridge.modelUID != "claude-opus-5-5-medium" || bridge.thoughtLevel != "high" {
+		t.Errorf("model option %q thought level %q; want the family's entry, at high", bridge.modelUID, bridge.thoughtLevel)
 	}
-	err := bridge.HandleConfig(`{"effort":"medium"}`)
-	if err == nil || !strings.Contains(err.Error(), "MODEL_UNAVAILABLE") {
-		t.Fatalf("switch to a model the account lacks: %v", err)
+	info := recorder.waitFor(t, time.Second, func(e msg.Event) bool {
+		return e.Type == msg.EventSessionInfo && e.Info.Model == "claude-opus-5-5"
+	})
+	if info.Info.Effort != "high" {
+		t.Errorf("session_info effort = %q, want the thought level devin reports", info.Info.Effort)
 	}
-	if err := bridge.HandleConfig(`{"disabled_tools":["exec"]}`); err == nil {
-		t.Fatal("a mid-session disabled_tools change was accepted but cannot apply")
+	// A model alone runs at its own default effort, as in devin.
+	if err := bridge.HandleConfig(`{"model":"claude-opus-4-7-high"}`); err != nil {
+		t.Fatalf("switch to a variant: %v", err)
+	}
+	if bridge.modelUID != "claude-opus-4-7-medium" || bridge.thoughtLevel != "high" {
+		t.Errorf("variant: model option %q thought level %q", bridge.modelUID, bridge.thoughtLevel)
+	}
+	for request, want := range map[string]string{
+		`{"effort":"max"}`:              "EFFORT_UNAVAILABLE",
+		`{"model":"claude-sonnet-5-5"}`: "MODEL_UNAVAILABLE",
+		`{"model":"gpt-9"}`:             "no \"gpt-9\"",
+		`{"disabled_tools":["exec"]}`:   "disabled_tools are fixed",
+	} {
+		if err := bridge.HandleConfig(request); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err %v, want %q", request, err, want)
+		}
+	}
+	if bridge.modelUID != "claude-opus-4-7-medium" || bridge.thoughtLevel != "high" {
+		t.Errorf("a refused change moved the session: %q at %q", bridge.modelUID, bridge.thoughtLevel)
 	}
 }
 
@@ -323,38 +345,46 @@ func TestReadMCPServersConvertsClaudeCodeShape(t *testing.T) {
 	}
 }
 
-func TestResolveDevinModel(t *testing.T) {
+func TestChooseModelOption(t *testing.T) {
 	var listing struct {
 		Families []devinModelFamily `json:"families"`
 	}
 	if err := json.Unmarshal([]byte(fakeCatalog), &listing); err != nil {
 		t.Fatal(err)
 	}
-	catalog := listing.Families
-	cases := []struct{ model, effort, want, err string }{
-		{"claude-opus-5-5", "high", "claude-opus-5-5-high", ""},
-		{"claude-opus-5-5", "", "claude-opus-5-5-medium", ""},
-		{"swe-2-flash-medium", "", "swe-2-flash-medium", ""},
-		{"claude-opus-5-5-high-fast", "high", "claude-opus-5-5-high-fast", ""},
-		{"claude-opus-5-5", "ultra", "", "offers efforts"},
-		{"gpt-9", "", "", "no \"gpt-9\""},
-		{"swe-2-flash-medium", "high", "", "does not match effort"},
-		{"", "", "", ""},
+	cases := []struct{ model, effort, wantOption, wantEffort, err string }{
+		{"claude-opus-5-5", "high", "claude-opus-5-5-medium", "high", ""},
+		{"claude-opus-5-5", "", "claude-opus-5-5-medium", "", ""},
+		{"claude-opus-5-5-high", "", "claude-opus-5-5-medium", "high", ""},
+		{"claude-opus-5-5-high-fast", "", "claude-opus-5-5-medium", "high-fast", ""},
+		{"claude-opus-4.7", "low", "claude-opus-4-7-medium", "low", ""},
+		{"claude-opus-4-7-high", "", "claude-opus-4-7-medium", "high", ""},
+		{"swe-2-flash-medium", "", "swe-2-flash-medium", "", ""},
+		{"claude-opus-5-5-high", "low", "", "", "does not match effort"},
+		{"claude-sonnet-5.5", "", "", "", "MODEL_UNAVAILABLE"},
+		{"gpt-9", "", "", "", "no \"gpt-9\""},
 	}
 	for _, c := range cases {
-		got, err := resolveDevinModel(catalog, c.model, c.effort)
+		option, effort, err := chooseModelOption(listing.Families, fakeModelOptions, c.model, c.effort)
 		if c.err != "" {
 			if err == nil || !strings.Contains(err.Error(), c.err) {
 				t.Errorf("%s/%s: err %v, want %q", c.model, c.effort, err, c.err)
 			}
 			continue
 		}
-		if err != nil || got != c.want {
-			t.Errorf("%s/%s = %q, %v; want %q", c.model, c.effort, got, err, c.want)
+		if err != nil || option != c.wantOption || effort != c.wantEffort {
+			t.Errorf("%s/%s = %q, %q, %v; want %q, %q", c.model, c.effort, option, effort, err, c.wantOption, c.wantEffort)
 		}
 	}
-	if effortOfVariant(catalog, "claude-opus-5-5-high") != "high" || familyOfVariant(catalog, "claude-opus-5-5-high") != "claude-opus-5-5" {
+	if familyOfVariant(listing.Families, "claude-opus-4-7-medium") != "claude-opus-4.7" {
 		t.Error("variant read-back")
+	}
+	if got := variantBase(devinModelFamily{Variants: []struct {
+		ModelUID string `json:"model_uid"`
+		Label    string `json:"label"`
+		CostTier string `json:"cost_tier"`
+	}{{ModelUID: "x-high"}, {ModelUID: "x-hyper"}}}); got != "x" {
+		t.Errorf("variant base of x-high and x-hyper = %q, want x", got)
 	}
 }
 
