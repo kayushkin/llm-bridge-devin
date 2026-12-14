@@ -68,5 +68,5 @@ echo "    -oneshot answers in its contract"
 # in llm-bridge-runner cross-builds and publishes it (todo 919fa8b7).
 ( cd "$REPO_DIR" && "$REPO_DIR/../llm-bridge-server/runner/scripts/publish-harness-wrapper.sh" "$BIN_NAME" )
 
-DEPLOY_GATE_BUILT_REVISION="$vcs_revision" "$HOME/bin/deploy-gate" record
+DEPLOY_GATE_BUILT_REVISION="$vcs_revision" DEPLOY_GATE_BUILT_MODIFIED="$vcs_modified" "$HOME/bin/deploy-gate" record
 echo "==> Done. Rollback: the newest $USER_BIN.backup-* next to it."
