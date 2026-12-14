@@ -26,6 +26,25 @@ BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 go build -o "$BUILD_DIR/$BIN_NAME" .
 
+# Read the revision from the binary just built, before anything is stopped or
+# installed: a binary with no vcs.revision cannot be traced to a commit, and
+# deploy-gate record writes this revision to the ledger.
+echo "==> Checking provenance..."
+buildinfo="$(go version -m "$BUILD_DIR/$BIN_NAME")"
+vcs_revision="$(printf '%s\n' "$buildinfo" | awk -F= '$1 ~ /[[:space:]]vcs\.revision$/ {print $2}')"
+vcs_modified="$(printf '%s\n' "$buildinfo" | awk -F= '$1 ~ /[[:space:]]vcs\.modified$/ {print $2}')"
+if [ -z "$vcs_revision" ]; then
+  echo "    REFUSING TO INSTALL: this binary carries no vcs.revision, so nothing can tie" >&2
+  echo "    it back to a commit. 'go build' writes no VCS stamp when it finds no .git" >&2
+  echo "    directory; the usual cause is building from a git worktree. Build from the main clone." >&2
+  exit 1
+fi
+echo "    vcs.revision=$vcs_revision"
+if [ "$vcs_modified" = "true" ]; then
+  echo "    WARNING: built from a dirty tree (vcs.modified=true); $vcs_revision names the" >&2
+  echo "    commit this binary was built near, not the source it was built from." >&2
+fi
+
 echo "==> Installing to $USER_BIN..."
 if [ -e "$USER_BIN" ]; then
   cp -p "$USER_BIN" "$USER_BIN.backup-$(date -u +%Y%m%dT%H%M%S)"
@@ -49,5 +68,5 @@ echo "    -oneshot answers in its contract"
 # in llm-bridge-runner cross-builds and publishes it (todo 919fa8b7).
 ( cd "$REPO_DIR" && "$REPO_DIR/../llm-bridge-server/runner/scripts/publish-harness-wrapper.sh" "$BIN_NAME" )
 
-"$HOME/bin/deploy-gate" record
+DEPLOY_GATE_BUILT_REVISION="$vcs_revision" "$HOME/bin/deploy-gate" record
 echo "==> Done. Rollback: the newest $USER_BIN.backup-* next to it."
