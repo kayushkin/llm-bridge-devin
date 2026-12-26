@@ -65,7 +65,7 @@ Built and measured against devin 3000.12.43.
 |---|---|
 | No dollars in ACP: usage has tokens, and the turn's ACUs come only in Cognition's own `agent_stopped` notification | Reports tokens and `cost.acu`, and leaves `cost.total_usd` at zero; the server's price per ACU turns ACUs into dollars |
 | The usage in `session/prompt`'s answer covers only the turn's last model call (a four-call turn answered 14,082 input tokens; its calls summed to 53,792) | Sums the turn's `usage_update` notifications, one per model call |
-| Cached tokens come only for the last call (`cachedReadTokens` in the prompt answer; `usage_update` has none) | Reports that figure as it is; across a whole turn it understates what was cached |
+| Input includes cache reads and writes. Only the last call reports the split. | Separates the last call's cached tokens from input once, keeping the total unchanged. Earlier calls count as input. One-shot calls use the same accounting and report `cost.acu` when available. |
 | No system prompt in ACP | Sends the system prompt as an embedded resource ahead of a new session's first message. Devin reads the project's `AGENTS.md` itself. Its one always-on rules file, `~/.devin/global_rules.md`, applies to every Devin session on the machine, so it cannot carry one session's prompt. |
 | No fork in ACP (`/fork` works only in the TUI) | Refuses with `FORK_UNSUPPORTED` |
 | `disabled_tools` read only when a session starts | A mid-session change is refused, not silently ignored |

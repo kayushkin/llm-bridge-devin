@@ -371,6 +371,48 @@ func (t *translator) handleCognitionNotification(method string, params json.RawM
 	}
 }
 
+// Devin includes cache reads and writes in input. Only the final call has a
+// cache breakdown, supplied by session/prompt rather than usage_update.
+func (t *translator) finishUsageLocked(last *promptUsage) (msg.TokenUsage, *msg.Cost, error) {
+	var cost *msg.Cost
+	if t.turnACU > 0 {
+		cost = &msg.Cost{ACU: t.turnACU}
+	}
+	usage := msg.TokenUsage{ContextTokens: t.contextUsed, ContextLimit: t.contextSize}
+	for _, call := range t.callUsages {
+		usage.InputTokens += call.InputTokens
+		usage.OutputTokens += call.OutputTokens
+		usage.TotalTokens += call.TotalTokens
+	}
+	if last == nil {
+		return usage, cost, nil
+	}
+	if len(t.callUsages) == 0 {
+		usage.InputTokens = last.InputTokens
+		usage.OutputTokens = last.OutputTokens
+		usage.TotalTokens = last.TotalTokens
+	}
+	cached := last.CachedReadTokens + last.CachedWriteTokens
+	if last.CachedReadTokens < 0 || last.CachedWriteTokens < 0 || cached > last.InputTokens {
+		return usage, cost, fmt.Errorf("invalid Devin cache counts: %d reads and %d writes for %d input tokens", last.CachedReadTokens, last.CachedWriteTokens, last.InputTokens)
+	}
+	if n := len(t.callUsages); n > 0 {
+		call := &t.callUsages[n-1]
+		if cached > call.InputTokens {
+			return usage, cost, fmt.Errorf("Devin reported %d cached tokens but only %d inputs on the final call", cached, call.InputTokens)
+		}
+		call.InputTokens -= cached
+		call.CacheReadTokens = last.CachedReadTokens
+		call.CacheWriteTokens = last.CachedWriteTokens
+		call.ReasoningTokens = last.ThoughtTokens
+	}
+	usage.InputTokens -= cached
+	usage.CacheReadTokens = last.CachedReadTokens
+	usage.CacheWriteTokens = last.CachedWriteTokens
+	usage.ReasoningTokens = last.ThoughtTokens
+	return usage, cost, nil
+}
+
 // finishTurn emits the turn's result once session/prompt has answered.
 func (t *translator) finishTurn(result promptResult, model string, frame json.RawMessage) {
 	t.mu.Lock()
@@ -382,31 +424,11 @@ func (t *translator) finishTurn(result promptResult, model string, frame json.Ra
 			t.finishToolCallLocked(id, sessionUpdate{Status: "failed"}, nil)
 		}
 	}
-	// The usage in session/prompt's answer is the turn's LAST model call
-	// only, not the turn (measured on devin 3000.12.43: a four-call turn
-	// answered 14,082 input tokens, its usage_updates summed to 53,792). The
-	// turn's usage is the sum of its calls; the answer is used only when no
-	// usage_update came.
-	usage := msg.TokenUsage{ContextTokens: t.contextUsed, ContextLimit: t.contextSize}
-	if len(t.callUsages) > 0 {
-		for _, call := range t.callUsages {
-			usage.InputTokens += call.InputTokens
-			usage.OutputTokens += call.OutputTokens
-		}
-		usage.TotalTokens = usage.InputTokens + usage.OutputTokens
-	} else if result.Usage != nil {
-		usage.InputTokens = result.Usage.InputTokens
-		usage.OutputTokens = result.Usage.OutputTokens
-		usage.TotalTokens = result.Usage.TotalTokens
-	}
-	if result.Usage != nil {
-		usage.CacheReadTokens = result.Usage.CachedReadTokens
-		usage.CacheWriteTokens = result.Usage.CachedWriteTokens
-		usage.ReasoningTokens = result.Usage.ThoughtTokens
-	}
-	var cost *msg.Cost
-	if t.turnACU > 0 {
-		cost = &msg.Cost{ACU: t.turnACU}
+	usage, cost, err := t.finishUsageLocked(result.Usage)
+	if err != nil {
+		failure := t.event(msg.EventError)
+		failure.Error = &msg.ErrorEvent{Code: "INVALID_USAGE", Message: err.Error()}
+		t.emit(failure)
 	}
 	e := t.event(msg.EventResult)
 	e.Result = &msg.ResultEvent{

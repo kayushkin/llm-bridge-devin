@@ -90,8 +90,12 @@ func TestTurnTranslatesToolCallsTextAndUsage(t *testing.T) {
 	usage := result.Result.Usage
 	// Two model calls (90/10 and 100/20); devin's prompt answer reports only
 	// the last (100/20), so the turn's usage must be the sum.
-	if usage.InputTokens != 190 || usage.OutputTokens != 30 || usage.TotalTokens != 220 || usage.CacheReadTokens != 40 || usage.ContextTokens != 110 || usage.ContextLimit != 1000 {
+	if usage.InputTokens != 125 || usage.OutputTokens != 30 || usage.TotalTokens != 220 || usage.CacheReadTokens != 40 || usage.CacheWriteTokens != 25 || usage.ContextTokens != 110 || usage.ContextLimit != 1000 {
 		t.Errorf("usage = %+v, want the sum of both calls", usage)
+	}
+	last := result.Result.APICallUsages[1]
+	if last.InputTokens != 35 || last.CacheReadTokens != 40 || last.CacheWriteTokens != 25 || last.TotalTokens != 120 {
+		t.Errorf("last call = %+v, want the cache split only on this call", last)
 	}
 	if result.Result.APICalls != 2 || result.Result.Model != "swe-2-flash" {
 		t.Errorf("api calls %d model %q", result.Result.APICalls, result.Result.Model)
@@ -418,6 +422,34 @@ func TestUnclosedToolCallGetsAFailedResultAtTurnEnd(t *testing.T) {
 	}
 	if !sawFailed {
 		t.Fatal("a tool call devin never closed was left running")
+	}
+}
+
+func TestPromptUsageWithoutNotifications(t *testing.T) {
+	tr := newTranslator(nil)
+	last := &promptUsage{InputTokens: 50, CachedReadTokens: 30, CachedWriteTokens: 20, OutputTokens: 4, TotalTokens: 54}
+	usage, _, err := tr.finishUsageLocked(last)
+	if err != nil || usage.InputTokens != 0 || usage.TotalTokens != 54 || usage.CacheWriteTokens != 20 || usage.CacheReadTokens != 30 {
+		t.Fatalf("usage = %+v, error = %v", usage, err)
+	}
+	last.CachedWriteTokens++
+	if _, _, err := tr.finishUsageLocked(last); err == nil {
+		t.Fatal("accepted more cached tokens than inputs")
+	}
+}
+
+func TestOneShotAccountsForTheWholeTurn(t *testing.T) {
+	cfg, _ := fakeDevinConfig(t, "normal")
+	response, err := oneShot(t.Context(), cfg, msg.OneShotRequest{Model: "swe-2-flash", Prompt: "list files"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := response.Usage
+	if u.TotalTokens != 220 || u.InputTokens+u.CacheReadTokens+u.CacheWriteTokens+u.OutputTokens != u.TotalTokens || u.CacheWriteTokens != 25 {
+		t.Fatalf("usage = %+v", u)
+	}
+	if response.Cost == nil || response.Cost.ACU != 0.25 || response.Cost.TotalUSD != 0 {
+		t.Fatalf("cost = %+v", response.Cost)
 	}
 }
 

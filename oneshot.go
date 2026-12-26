@@ -127,6 +127,7 @@ func oneShot(ctx context.Context, cfg Config, request msg.OneShotRequest) (*msg.
 	if err != nil {
 		return nil, err
 	}
+	bridge.translator.beginTurn()
 	var result promptResult
 	if err := process.conn.call(ctx, "session/prompt", promptParams{SessionID: sessionID, Prompt: prompt}, &result); err != nil {
 		return nil, err
@@ -144,15 +145,11 @@ func oneShot(ctx context.Context, cfg Config, request msg.OneShotRequest) (*msg.
 	bridge.mu.Lock()
 	response.Model = familyOfVariant(catalog, bridge.modelUID)
 	bridge.mu.Unlock()
-	if result.Usage != nil {
-		response.Usage = msg.TokenUsage{
-			InputTokens:      result.Usage.InputTokens,
-			OutputTokens:     result.Usage.OutputTokens,
-			TotalTokens:      result.Usage.TotalTokens,
-			CacheReadTokens:  result.Usage.CachedReadTokens,
-			CacheWriteTokens: result.Usage.CachedWriteTokens,
-			ReasoningTokens:  result.Usage.ThoughtTokens,
-		}
+	bridge.translator.mu.Lock()
+	response.Usage, response.Cost, err = bridge.translator.finishUsageLocked(result.Usage)
+	bridge.translator.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	return response, nil
 }

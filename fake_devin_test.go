@@ -165,7 +165,7 @@ func fakeACP(behavior string) {
 			update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "done: "}})
 			update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "a.txt"}})
 			write(map[string]any{"jsonrpc": "2.0", "method": "_cognition.ai/agent_stopped", "params": map[string]any{"cause": "complete", "sessionId": sid, "stats": map[string]any{"modelLabel": "SWE-2 Flash", "acuCost": 0.25}}})
-			reply(map[string]any{"stopReason": "end_turn", "usage": map[string]any{"totalTokens": 120, "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 40}})
+			reply(map[string]any{"stopReason": "end_turn", "usage": map[string]any{"totalTokens": 120, "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 40, "cachedWriteTokens": 25}})
 		default:
 			if len(frame.ID) > 0 && frame.Method != "" {
 				write(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "error": map[string]any{"code": -32601, "message": "unknown"}})
