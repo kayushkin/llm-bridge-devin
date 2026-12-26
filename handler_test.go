@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +93,13 @@ func TestTurnTranslatesToolCallsTextAndUsage(t *testing.T) {
 	// the last (100/20), so the turn's usage must be the sum.
 	if usage.InputTokens != 125 || usage.OutputTokens != 30 || usage.TotalTokens != 220 || usage.CacheReadTokens != 40 || usage.CacheWriteTokens != 25 || usage.ContextTokens != 110 || usage.ContextLimit != 1000 {
 		t.Errorf("usage = %+v, want the sum of both calls", usage)
+	}
+	if len(result.Result.APICallUsages) != 2 {
+		t.Fatalf("call usage = %+v, want two calls", result.Result.APICallUsages)
+	}
+	first := result.Result.APICallUsages[0]
+	if first.InputTokens != 90 || first.CacheReadTokens != 0 || first.CacheWriteTokens != 0 || first.TotalTokens != 100 {
+		t.Errorf("first call = %+v, want unchanged input", first)
 	}
 	last := result.Result.APICallUsages[1]
 	if last.InputTokens != 35 || last.CacheReadTokens != 40 || last.CacheWriteTokens != 25 || last.TotalTokens != 120 {
@@ -432,9 +440,34 @@ func TestPromptUsageWithoutNotifications(t *testing.T) {
 	if err != nil || usage.InputTokens != 0 || usage.TotalTokens != 54 || usage.CacheWriteTokens != 20 || usage.CacheReadTokens != 30 {
 		t.Fatalf("usage = %+v, error = %v", usage, err)
 	}
-	last.CachedWriteTokens++
-	if _, _, err := tr.finishUsageLocked(last); err == nil {
-		t.Fatal("accepted more cached tokens than inputs")
+	for _, invalid := range []promptUsage{
+		{InputTokens: 50, CachedReadTokens: 30, CachedWriteTokens: 21},
+		{InputTokens: 50, CachedReadTokens: -1, CachedWriteTokens: 1},
+		{InputTokens: 50, CachedReadTokens: 1, CachedWriteTokens: -1},
+		{InputTokens: 50, CachedReadTokens: math.MaxInt, CachedWriteTokens: 1},
+	} {
+		if got, _, err := tr.finishUsageLocked(&invalid); err == nil {
+			t.Errorf("accepted invalid cache counts %+v and reported %+v", invalid, got)
+		}
+	}
+}
+
+func TestCacheSplitCannotExceedFinalUsageUpdate(t *testing.T) {
+	recorder := &eventRecorder{}
+	translator := newTranslator(recorder.emit)
+	translator.beginTurn()
+	translator.callUsages = []msg.TokenUsage{
+		{InputTokens: 90, TotalTokens: 90},
+		{InputTokens: 10, TotalTokens: 10},
+	}
+	translator.finishTurn(promptResult{Usage: &promptUsage{InputTokens: 50, CachedReadTokens: 11}}, "m", nil)
+	events := recorder.events
+	if len(events) != 2 || events[0].Type != msg.EventError || events[0].Error.Code != "INVALID_USAGE" || events[1].Type != msg.EventResult {
+		t.Fatalf("want an invalid usage error followed by a result, got %+v", events)
+	}
+	result := events[1].Result
+	if result.Usage.InputTokens != 100 || result.Usage.CacheReadTokens != 0 || result.APICallUsages[1].InputTokens != 10 {
+		t.Fatalf("invalid cache counts changed the reported input, got %+v", result)
 	}
 }
 
@@ -445,7 +478,7 @@ func TestOneShotAccountsForTheWholeTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := response.Usage
-	if u.TotalTokens != 220 || u.InputTokens+u.CacheReadTokens+u.CacheWriteTokens+u.OutputTokens != u.TotalTokens || u.CacheWriteTokens != 25 {
+	if u.TotalTokens != 220 || u.InputTokens != 125 || u.CacheReadTokens != 40 || u.CacheWriteTokens != 25 || u.OutputTokens != 30 {
 		t.Fatalf("usage = %+v", u)
 	}
 	if response.Cost == nil || response.Cost.ACU != 0.25 || response.Cost.TotalUSD != 0 {

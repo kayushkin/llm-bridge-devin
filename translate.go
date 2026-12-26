@@ -392,10 +392,12 @@ func (t *translator) finishUsageLocked(last *promptUsage) (msg.TokenUsage, *msg.
 		usage.OutputTokens = last.OutputTokens
 		usage.TotalTokens = last.TotalTokens
 	}
-	cached := last.CachedReadTokens + last.CachedWriteTokens
-	if last.CachedReadTokens < 0 || last.CachedWriteTokens < 0 || cached > last.InputTokens {
+	// Check the counts before adding them so their sum cannot overflow.
+	if last.CachedReadTokens < 0 || last.CachedWriteTokens < 0 ||
+		last.CachedReadTokens > last.InputTokens || last.CachedWriteTokens > last.InputTokens-last.CachedReadTokens {
 		return usage, cost, fmt.Errorf("invalid Devin cache counts: %d reads and %d writes for %d input tokens", last.CachedReadTokens, last.CachedWriteTokens, last.InputTokens)
 	}
+	cached := last.CachedReadTokens + last.CachedWriteTokens
 	if n := len(t.callUsages); n > 0 {
 		call := &t.callUsages[n-1]
 		if cached > call.InputTokens {
@@ -428,6 +430,7 @@ func (t *translator) finishTurn(result promptResult, model string, frame json.Ra
 	if err != nil {
 		failure := t.event(msg.EventError)
 		failure.Error = &msg.ErrorEvent{Code: "INVALID_USAGE", Message: err.Error()}
+		failure.Raw = frame
 		t.emit(failure)
 	}
 	e := t.event(msg.EventResult)
